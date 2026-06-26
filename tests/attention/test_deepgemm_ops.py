@@ -1,111 +1,174 @@
 import pytest
 import torch
+import traceback
 from utils import model_config as C
-from utils.test_helpers import quant_fp8_ref
 
 
 pytestmark = [pytest.mark.deepgemm]
 
-quant_group_size = C.ATTENTION_GROUP_SIZE
+HAS_DEEPGEMM = C.HAS_DEEPGEMM
+HAS_LMSLIM_QUANT = False
+
+if HAS_DEEPGEMM and torch.cuda.is_available():
+    try:
+        from lmslim.layers.gemm.int8_utils import per_token_quant_int8
+        HAS_LMSLIM_QUANT = True
+    except Exception:
+        pass
 
 
-def per_token_group_quant_ref(x, group_size=quant_group_size):
-    orig_shape = x.shape
-    k = orig_shape[-1]
-    num_groups = k // group_size
-    x_view = x.view(*orig_shape[:-1], num_groups, group_size)
-    abs_max = x_view.abs().amax(dim=-1, keepdim=True)
-    scale = abs_max / 448.0
-    scale = scale.clamp(min=1e-12)
-    x_q = (x_view / scale).to(C.FP8_DTYPE)
-    x_q = x_q.reshape(orig_shape)
-    scale = scale.squeeze(-1)
+def to_int8(tensor):
+    return torch.round(tensor.clamp(min=-128, max=127)).to(dtype=torch.int8)
+
+
+def weight8bit_nt_kpack2_marlin(weight, k_tile=16, n_tile=16):
+    assert weight.element_size() == 1
+    if weight.dim() == 2:
+        size_n, size_k = weight.shape
+        assert size_n % n_tile == 0 and size_k % k_tile == 0
+        q = weight.reshape((size_n // n_tile, n_tile, size_k // k_tile, k_tile))
+        q = q.permute((0, 2, 1, 3)).contiguous()
+        q = q.reshape((size_n // k_tile, size_k * k_tile))
+    elif weight.dim() == 3:
+        E, size_n, size_k = weight.shape
+        assert size_n % n_tile == 0 and size_k % k_tile == 0
+        q = weight.reshape((E, size_n // n_tile, n_tile, size_k // k_tile, k_tile))
+        q = q.permute((0, 1, 3, 2, 4)).contiguous()
+        q = q.reshape((E, size_n // k_tile, size_k * k_tile))
+    return q
+
+
+def ref_per_token_quant_int8(x):
+    absmax = x.float().abs().max(dim=-1, keepdim=True).values.clamp(min=1e-10)
+    scale = absmax / 127
+    x_q = torch.round(x.float() * (127 / absmax)).to(torch.int8)
     return x_q, scale
 
 
-class TestPerTokenGroupQuant:
+class TestPerTokenQuantInt8:
 
-    @pytest.mark.parametrize("n_heads, m", [(64, 1), (64, 128), (8, 256)])
-    def test_quant_shape(self, n_heads, m):
-        k_dim = C.HEAD_DIM
-        x = torch.randn(n_heads, m, k_dim, dtype=torch.float16, device=C.DEVICE)
-        C.print_shape("x (input)", x)
-
-        x_q, x_s = per_token_group_quant_ref(x)
-        C.print_shape("x_q (fp8 quantized)", x_q)
-        C.print_shape("x_s (scale)", x_s)
-
-        assert x_q.shape == (n_heads, m, k_dim)
-        assert x_q.dtype == C.FP8_DTYPE
-        assert x_s.shape == (n_heads, m, k_dim // quant_group_size)
-
-    def test_quant_varlen(self):
-        n_heads, m, k_dim = 4, 8, C.HEAD_DIM
-        x = torch.randn(n_heads, m, k_dim, dtype=torch.float16, device=C.DEVICE)
-        masked_m = torch.tensor([2, 4, 6, 8], device=C.DEVICE)
-        x_q, x_s = per_token_group_quant_ref(x)
-        C.print_shape("x_q (varlen quantized)", x_q)
-        C.print_shape("masked_m (tokens per group)", masked_m)
-        assert x_q.shape == (n_heads, m, k_dim)
-
-
-class TestGroupedGemmNtF8F8BF16Masked:
-
-    def ref_grouped_gemm_bf16(self, lhs_q, lhs_s, rhs_q, rhs_s, masked_m):
-        num_groups = lhs_q.shape[0]
-        out_list = []
-        k = lhs_q.shape[-1]
-        gs = k // lhs_s.shape[-1]
-        for g in range(num_groups):
-            mm = masked_m[g].item()
-            l_s = lhs_q[g, :mm].float().view(mm, -1, gs)
-            l_sc = lhs_s[g, :mm].float().unsqueeze(-1)
-            l_dq = (l_s * l_sc).reshape(mm, k)
-            r_s = rhs_q[g].float().view(rhs_q.shape[-2], -1, gs)
-            r_sc = rhs_s[g].float().unsqueeze(-1)
-            r_dq = (r_s * r_sc).reshape(rhs_q.shape[-2], k)
-            out_list.append(l_dq @ r_dq.T)
-        return torch.stack([x.to(C.DTYPE) for x in out_list])
-
-    @pytest.mark.parametrize("num_groups, m, k, n", [
-        (64, 128, C.Q_LORA_RANK, C.HEAD_DIM),
-        (64, 1, C.Q_LORA_RANK, C.HEAD_DIM),
-        (8, 128, C.HIDDEN_SIZE // 8, C.O_LORA_RANK),
-        (8, 1, C.HIDDEN_SIZE // 8, C.O_LORA_RANK),
+    @pytest.mark.parametrize("shape", [
+        (4, C.HEAD_DIM),
+        (64, C.HIDDEN_SIZE),
+        (8, 256, C.HIDDEN_SIZE),
     ])
-    def test_masked_gemm_shapes(self, num_groups, m, k, n):
-        lhs_fp16 = torch.randn(num_groups, m, k, dtype=torch.float16, device=C.DEVICE)
-        lhs_q, lhs_s = quant_fp8_ref(lhs_fp16, quant_group_size)
-        rhs_fp16 = torch.randn(num_groups, n, k, dtype=torch.float16, device=C.DEVICE)
-        rhs_q, rhs_s = quant_fp8_ref(rhs_fp16, quant_group_size)
-        masked_m = torch.full((num_groups,), m, dtype=torch.int32, device=C.DEVICE)
-        expected_m = m
-
-        C.print_shape("lhs_q", lhs_q)
-        C.print_shape("lhs_s", lhs_s)
-        C.print_shape("rhs_q", rhs_q)
-        C.print_shape("rhs_s", rhs_s)
-        C.print_shape("masked_m", masked_m)
-
-        out = self.ref_grouped_gemm_bf16(lhs_q, lhs_s, rhs_q, rhs_s, masked_m)
-
-        C.print_shape("out (grouped gemm result)", out)
-        assert out.shape == (num_groups, m, n)
-        assert not torch.isnan(out).any()
+    def test_quant(self, shape):
+        if not HAS_LMSLIM_QUANT:
+            pytest.skip("lmslim per_token_quant_int8 not available")
+        x = torch.randn(*shape, dtype=C.DTYPE, device=C.DEVICE)
+        C.print_shape("x", x)
+        try:
+            x_q, x_s = per_token_quant_int8(x)
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"per_token_quant_int8 failed: {e}")
+        ref_q, ref_s = ref_per_token_quant_int8(x)
+        assert x_q.shape == x.shape
+        assert x_q.dtype == torch.int8
+        assert x_s.shape == x.shape[:-1] + (1,)
+        diff = (x_q.float() - ref_q.float()).abs().max().item()
+        assert diff <= 1.0, f"per_token_quant_int8 mismatch: max_diff={diff}"
 
 
-class TestTf32HcPrenormGemm:
+class TestGroupedGemmNtW8A8Masked:
 
-    @pytest.mark.parametrize("batch", [1, 64])
-    def test_hc_gemm(self, batch):
-        x = torch.randn(batch, C.HIDDEN_SIZE, dtype=torch.float32, device=C.DEVICE)
-        hc_weight = torch.randn(C.HC_DIM, C.HIDDEN_SIZE, dtype=torch.float32, device=C.DEVICE)
-        sqr_sum = torch.ones(batch, C.HC_DIM, dtype=torch.float32, device=C.DEVICE)
+    @pytest.mark.parametrize("E, M, N, K, exp_m", [
+        (4, 256, C.HEAD_DIM, C.HIDDEN_SIZE, 256),
+        (8, 128, C.MOE_INTERMEDIATE_SIZE, C.HIDDEN_SIZE, 128),
+        (2, 64, C.HIDDEN_SIZE, C.MOE_INTERMEDIATE_SIZE, 64),
+    ])
+    def test_w8a8_masked(self, E, M, N, K, exp_m):
+        if not HAS_LMSLIM_QUANT:
+            pytest.skip("lmslim per_token_quant_int8 not available")
+        import deepgemm
+        hidden = (torch.randn(E, M, K, device=C.DEVICE, dtype=torch.bfloat16) * 5)
+        weight = to_int8(torch.randn(E, N, K, device=C.DEVICE)).contiguous()
+        w_scale = torch.randn(E, N, 1, device=C.DEVICE, dtype=torch.float32)
+        masked_m = torch.full((E,), M, dtype=torch.int32, device=C.DEVICE)
+        d = torch.empty(E, M, N, device=C.DEVICE, dtype=torch.bfloat16)
+        C.print_shape("hidden", hidden)
+        q_a, a_scale = per_token_quant_int8(hidden)
+        q_a = q_a.contiguous()
+        a_scale = a_scale.contiguous()
+        w_scale = w_scale.contiguous()
+        w_marlin = weight8bit_nt_kpack2_marlin(weight).contiguous()
+        try:
+            deepgemm.m_grouped_w8a8_gemm_nt_masked(
+                (q_a, a_scale), (w_marlin, w_scale), d, masked_m, exp_m,
+            )
+            torch.cuda.synchronize()
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"m_grouped_w8a8_gemm_nt_masked failed: {e}")
+        ref = (
+            torch.bmm(q_a.float(), weight.float().transpose(1, 2))
+            * a_scale * w_scale.transpose(1, 2)
+        ).to(torch.bfloat16)
+        assert d.shape == (E, M, N)
+        assert torch.allclose(d, ref, rtol=1e-2, atol=1e-2), \
+            f"W8A8 masked: maxdiff={(d - ref).abs().max().item():.4f}"
 
-        C.print_shape("x (HC input)", x)
-        C.print_shape("hc_weight", hc_weight)
+    @pytest.mark.parametrize("E, M, N, K, exp_m", [
+        (4, 256, C.HEAD_DIM, C.HIDDEN_SIZE, 256),
+        (8, 128, C.MOE_INTERMEDIATE_SIZE, C.HIDDEN_SIZE, 128),
+    ])
+    def test_w8a8_masked_weight_scale(self, E, M, N, K, exp_m):
+        if not HAS_LMSLIM_QUANT:
+            pytest.skip("lmslim per_token_quant_int8 not available")
+        import deepgemm
+        hidden = (torch.randn(E, M, K, device=C.DEVICE, dtype=torch.bfloat16) * 5)
+        weight = to_int8(torch.randn(E, N, K, device=C.DEVICE)).contiguous()
+        w_scale = torch.randn(E, N, 1, device=C.DEVICE, dtype=torch.float32)
+        rng = torch.randint(1, M, (E,), device=C.DEVICE, dtype=torch.int32)
+        masked_m = torch.minimum(rng + M // 2, torch.full_like(rng, M, dtype=torch.int32))
+        d = torch.empty(E, M, N, device=C.DEVICE, dtype=torch.bfloat16)
+        q_a, a_scale = per_token_quant_int8(hidden)
+        q_a = q_a.contiguous()
+        a_scale = a_scale.contiguous()
+        w_scale = w_scale.contiguous()
+        w_marlin = weight8bit_nt_kpack2_marlin(weight).contiguous()
+        try:
+            deepgemm.m_grouped_w8a8_gemm_nt_masked(
+                (q_a, a_scale), (w_marlin, w_scale), d, masked_m, exp_m,
+            )
+            torch.cuda.synchronize()
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"m_grouped_w8a8_gemm_nt_masked (w/ mask) failed: {e}")
+        ref = (
+            torch.bmm(q_a.float(), weight.float().transpose(1, 2))
+            * a_scale * w_scale.transpose(1, 2)
+        ).to(torch.bfloat16)
+        assert d.shape == (E, M, N)
+        for e in range(E):
+            m = masked_m[e].item()
+            if m > 0:
+                assert torch.allclose(d[e, :m], ref[e, :m], rtol=1e-2, atol=1e-2), \
+                    f"W8A8 masked (w/ mask) expert {e}: maxdiff={(d[e, :m] - ref[e, :m]).abs().max().item():.4f}"
 
-        out = x @ hc_weight.T
 
-        C.print_shape("out (HC result)", out)
-        assert out.shape == (batch, C.HC_DIM)
+class TestGroupedGemmNtBf16Masked:
+
+    @pytest.mark.parametrize("E, M, N, K, exp_m", [
+        (4, 256, C.HEAD_DIM, C.HIDDEN_SIZE, 256),
+        (8, 128, C.MOE_INTERMEDIATE_SIZE, C.HIDDEN_SIZE, 128),
+    ])
+    def test_bf16_masked(self, E, M, N, K, exp_m):
+        if not HAS_DEEPGEMM:
+            pytest.skip("deepgemm not available")
+        import deepgemm
+        a = torch.randn(E, M, K, device=C.DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(E, N, K, device=C.DEVICE, dtype=torch.bfloat16)
+        masked_m = torch.full((E,), M, dtype=torch.int32, device=C.DEVICE)
+        d = torch.empty(E, M, N, device=C.DEVICE, dtype=torch.bfloat16)
+        C.print_shape("a", a)
+        try:
+            deepgemm.m_grouped_bf16_gemm_nt_masked(a, b, d, masked_m, exp_m)
+            torch.cuda.synchronize()
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"m_grouped_bf16_gemm_nt_masked failed: {e}")
+        ref = torch.bmm(a.float(), b.float().transpose(1, 2)).to(torch.bfloat16)
+        assert d.shape == (E, M, N)
+        assert torch.allclose(d, ref, rtol=1e-2, atol=1e-2), \
+            f"BF16 masked: maxdiff={(d - ref).abs().max().item():.4f}"

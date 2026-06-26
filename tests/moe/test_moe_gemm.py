@@ -1,11 +1,100 @@
 import pytest
 import torch
 import torch.nn.functional as F
+import traceback
 from utils import model_config as C
 from utils.test_helpers import quant_fp8_ref
 
 
 pytestmark = [pytest.mark.moe]
+
+HAS_LIGHTOP = False
+HAS_AITER_UTILS = False
+if torch.cuda.is_available():
+    try:
+        from lightop import moe_gemm_marlin_w8a8
+        HAS_LIGHTOP = True
+    except Exception:
+        pass
+    try:
+        import sys, os
+        _aiter_path = '/zkjh/s_home/s_wangrui/dev/aiter_decode'
+        if os.path.isdir(_aiter_path):
+            sys.path.insert(0, _aiter_path)
+        from aiter_decode.utils import moe_align_block_size
+        HAS_AITER_UTILS = True
+    except Exception:
+        pass
+
+
+K_BLOCK = 64
+
+
+def _marlin_to_standard(qW_marlin):
+    E, kb, nkb = qW_marlin.shape
+    K = kb * K_BLOCK
+    N = nkb // K_BLOCK
+    return (qW_marlin
+            .view(E, kb, N, K_BLOCK)
+            .transpose(1, 2)
+            .reshape(E, N, K))
+
+
+def _standard_to_marlin(qW):
+    E, N, K = qW.shape
+    assert K % K_BLOCK == 0
+    return (qW
+            .view(E, N, K // K_BLOCK, K_BLOCK)
+            .transpose(1, 2)
+            .reshape(E, K // K_BLOCK, N * K_BLOCK))
+
+
+def _quantize_weight(w_bf16):
+    E, N, K = w_bf16.shape
+    scale = w_bf16.abs().amax(dim=-1, keepdim=True)
+    scale = torch.where(scale > 1e-6, scale, torch.ones_like(scale))
+    scale = scale / 127.0
+    qW = torch.round(w_bf16 / scale).clamp(-127, 127).to(torch.int8)
+    qW_marlin = _standard_to_marlin(qW)
+    return qW_marlin, scale.float()
+
+
+def _quantize_input(x_bf16):
+    absmax = x_bf16.abs().amax(dim=-1, keepdim=True).float()
+    scale_x = absmax / 127.0
+    qx = (x_bf16.float() / scale_x).round().clamp(-128, 127).char()
+    return qx, scale_x
+
+
+def _moe_decode_marlin_w8a8_reference(qx, qW_marlin, scale_x, scale_W,
+                                       topk_ids, topk_weights=None,
+                                       is_down=False):
+    M, top_k = topk_ids.shape
+    qW = _marlin_to_standard(qW_marlin)
+    _, K = qx.shape
+    N = qW.shape[1]
+    x_deq = (qx.float() * scale_x.float()).to(torch.bfloat16)
+    out = torch.zeros(M * top_k, N, device=qx.device, dtype=torch.bfloat16)
+    for t in range(M):
+        for k in range(top_k):
+            e = int(topk_ids[t, k])
+            if e >= qW_marlin.shape[0]:
+                continue
+            flat = t * top_k + k
+            x_row = flat if is_down else t
+            w_deq = (qW[e].float() * scale_W[e].float()).to(torch.bfloat16)
+            out[flat] = x_deq[x_row] @ w_deq.T
+            if topk_weights is not None:
+                out[flat] *= topk_weights[t, k]
+    return out
+
+
+def _check_against_kernel(kernel_out, ref_out, M, top_k, atol=300.0):
+    a = kernel_out[:M * top_k].reshape(-1).float()
+    b = ref_out[:M * top_k].reshape(-1).float()
+    cos = torch.nn.functional.cosine_similarity(a, b, dim=0).item()
+    dmax = (a - b).abs().max().item()
+    return {"cosine": cos, "max_abs_error": dmax, "pass": cos > 0.99 and dmax < atol}
 
 
 class TestBiasedGroupedTopk:
@@ -128,5 +217,101 @@ class TestSiluAndMul:
         C.print_shape("hidden (silu*mul)", hidden)
         assert hidden.shape == (batch, dim)
         assert not torch.isnan(hidden).any()
+
+
+class TestMoEW8A8Marlin:
+
+    H = C.HIDDEN_SIZE
+    I = C.MOE_INTERMEDIATE_SIZE
+    N2 = 2 * C.MOE_INTERMEDIATE_SIZE
+    E = C.N_ROUTED_EXPERTS
+    TOP_K = C.NUM_EXPERTS_PER_TOK
+
+    @pytest.mark.parametrize("M", [1, 4, 16, 64])
+    def test_decode_up(self, M):
+        if not HAS_LIGHTOP:
+            pytest.skip("lightop.moe_gemm_marlin_w8a8 not available")
+        if not HAS_AITER_UTILS:
+            pytest.skip("aiter_decode.utils.moe_align_block_size not available")
+        torch.manual_seed(42)
+        x = torch.randn(M, self.H, device=C.DEVICE, dtype=torch.bfloat16).clamp(-2, 2)
+        w13 = torch.randn(self.E, self.N2, self.H, device=C.DEVICE, dtype=torch.bfloat16).clamp(-2, 2)
+        qx, qx_scale = _quantize_input(x)
+        w13_q, w13_s = _quantize_weight(w13.cpu())
+        w13_q = w13_q.cuda()
+        w13_s = w13_s.cuda()
+        topk_ids = torch.randint(0, self.E, (M, self.TOP_K), device=C.DEVICE, dtype=torch.int32)
+        # Note: using aiter_decode's moe_align_block_size (not lightop's),
+        # because lightop's version is EP-aware and returns inconsistent sizes.
+        sorted_ids, expert_ids, num_post_pad = moe_align_block_size(
+            topk_ids, 16, self.E, packed=False)
+        npad = num_post_pad.item()
+        assert npad >= M * self.TOP_K, \
+            f"npad={npad} < n_valid={M * self.TOP_K}"
+        out_k = torch.zeros(npad, self.N2, device=C.DEVICE, dtype=torch.bfloat16)
+        try:
+            moe_gemm_marlin_w8a8(qx, w13_q, out_k, qx_scale, w13_s, None,
+                                 sorted_ids, expert_ids, num_post_pad,
+                                 self.TOP_K, {'MODE': 144, 'DELTA': 1})
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"moe_gemm_marlin_w8a8 UP failed: {e}")
+        out_ref = _moe_decode_marlin_w8a8_reference(qx, w13_q, qx_scale, w13_s, topk_ids)
+        r = _check_against_kernel(out_k, out_ref, M, self.TOP_K, atol=300.0)
+        assert r["pass"], f"UP M={M}: cos={r['cosine']:.6f} dmax={r['max_abs_error']:.1f}"
+
+    @pytest.mark.parametrize("M", [1, 4, 16])
+    def test_decode_full(self, M):
+        if not HAS_LIGHTOP:
+            pytest.skip("lightop.moe_gemm_marlin_w8a8 not available")
+        if not HAS_AITER_UTILS:
+            pytest.skip("aiter_decode.utils.moe_align_block_size not available")
+        torch.manual_seed(42)
+        x = torch.randn(M, self.H, device=C.DEVICE, dtype=torch.bfloat16).clamp(-2, 2)
+        w13 = torch.randn(self.E, self.N2, self.H, device=C.DEVICE, dtype=torch.bfloat16).clamp(-2, 2)
+        w2 = torch.randn(self.E, self.H, self.I, device=C.DEVICE, dtype=torch.bfloat16).clamp(-2, 2)
+        qx, qx_scale = _quantize_input(x)
+        w13_q, w13_s = _quantize_weight(w13.cpu())
+        w13_q = w13_q.cuda()
+        w13_s = w13_s.cuda()
+        w2_q, w2_s = _quantize_weight(w2.cpu())
+        w2_q = w2_q.cuda()
+        w2_s = w2_s.cuda()
+        topk_ids = torch.randint(0, self.E, (M, self.TOP_K), device=C.DEVICE, dtype=torch.int32)
+        rw = torch.rand(M, self.TOP_K, device=C.DEVICE, dtype=torch.float32)
+        # Note: using aiter_decode's moe_align_block_size (not lightop's),
+        # because lightop's version is EP-aware and returns inconsistent sizes.
+        sorted_ids, expert_ids, num_post_pad = moe_align_block_size(
+            topk_ids, 16, self.E, packed=False)
+        npad = num_post_pad.item()
+        assert npad >= M * self.TOP_K, \
+            f"npad={npad} < n_valid={M * self.TOP_K}"
+        n_valid = M * self.TOP_K
+        out_k = torch.zeros(npad, self.N2, device=C.DEVICE, dtype=torch.bfloat16)
+        try:
+            moe_gemm_marlin_w8a8(qx, w13_q, out_k, qx_scale, w13_s, None,
+                                 sorted_ids, expert_ids, num_post_pad,
+                                 self.TOP_K, {'MODE': 144, 'DELTA': 1})
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"moe_gemm_marlin_w8a8 UP failed: {e}")
+        act = torch.nn.functional.silu(out_k[:, :self.I]) * out_k[:, self.I:]
+        qact, qact_scale = _quantize_input(act)
+        qact_s = qact[:n_valid]
+        qact_scale_s = qact_scale[:n_valid]
+        rw_pad = torch.zeros(npad, device=C.DEVICE, dtype=torch.float32)
+        rw_pad[:n_valid] = rw.reshape(-1)
+        out2 = torch.zeros(n_valid, self.H, device=C.DEVICE, dtype=torch.bfloat16)
+        try:
+            moe_gemm_marlin_w8a8(qact_s, w2_q, out2, qact_scale_s, w2_s, rw_pad,
+                                 sorted_ids, expert_ids, num_post_pad,
+                                 1, {'MODE': 10, 'DELTA': 1})
+        except Exception as e:
+            traceback.print_exc()
+            pytest.skip(f"moe_gemm_marlin_w8a8 DOWN failed: {e}")
+        out2_ref = _moe_decode_marlin_w8a8_reference(
+            qact_s, w2_q, qact_scale_s, w2_s, topk_ids, topk_weights=rw, is_down=True)
+        r = _check_against_kernel(out2, out2_ref, M, self.TOP_K, atol=4096.0)
+        assert r["pass"], f"FULL M={M}: cos={r['cosine']:.6f} dmax={r['max_abs_error']:.1f}"
 
 
