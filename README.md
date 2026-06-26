@@ -73,7 +73,7 @@ python3 -m pytest tests/ -v -m "not flash_mla"
 
 | 日期 | 通过 | 跳过 | 失败 | 说明 |
 |------|------|------|------|------|
-| 2026-06-26 | 40 | 0 | 0 | 全部通过 |
+| 2026-06-26 | 40 | 0 | 0 | PyTorch refs + precision assertions, all pass |
 
 ## 真实形状验证
 
@@ -116,9 +116,24 @@ python3 -m pytest tests/ -v -m "not flash_mla"
 | `dense_decode_fwd` | ❌ | 元数据形状不匹配 |
 | `sparse_decode_fwd` | ❌ | "DSA BF16 sparse decode not built (gfx936-only build)" |
 
+## PyTorch 参考实现与精度容差
+
+每个 JIT kernel 测试都有对应的 PyTorch 参考实现，并使用 `torch.allclose` 进行精度验证：
+
+| 算子 | 参考实现 | 精度容差 (atol/rtol) | 说明 |
+|------|---------|-------------------|------|
+| `fused_rope` | pair-wise interleaved complex rotation | `1e-2 / 1e-2` | |
+| `apply_rotary_emb_triton` | 同上，应用于最后 rope_dim 元素 | `1e-2 / 1e-2` | |
+| `rmsnorm_self` | `x * rsqrt(x².mean + eps)` | `2e-2 / 2e-2` | bf16 舍入误差 |
+| `linear_bf16_fp32` | `x.float() @ w.T` | `1e-2 / 1e-2` | |
+| `mask_topk_ids` | `topk_ids.clone(); out[num_token_non_padded:] = -1` | exact match | |
+| `topk_transform_512` | shape + any(>=0) | — | JIT kernel 行为复杂，跳过精确匹配 |
+| `flash_mla decode` | unpage k_cache + einsum attention | `1.0 / 0.5` | DCU decode kernel |
+| `fp8_gemm` | fp8 quantize + dequantize + matmul | `15.0 / 0.15` | fp8 量化误差可达 10-15% |
+
 ## 剩余问题
 
-全部测试已通过（0 skip），以下为历史背景：
+已无失败测试。以下为历史背景：
 
 1. **HIP JIT `.cuh` 编译 bug** — `rmsnorm.cuh` / `silu_and_mul_masked_post_quant_tmp.cuh` 中的 `HIP_vector_type` 结构化绑定、`topk_1024.cuh` 中的 `hipFuncSetAttribute`、`__shfl_up_sync` 替代问题
 2. **CK bf16×fp32 GEMM 在 BW 上产生 NaN** — 无调优配置，回退到损坏的 cublas stub
